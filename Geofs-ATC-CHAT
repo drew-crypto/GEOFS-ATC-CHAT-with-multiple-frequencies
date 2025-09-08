@@ -1,0 +1,331 @@
+// ==UserScript==
+// @name         GeoFS ATC Chat System - Firebase Real-Time with Notifications v5.2
+// @namespace    http://tampermonkey.net/
+// @version      5.2
+// @description  ATC & Pilot chat with frequencies, flight info, map for GeoFS. Firebase realtime, notifications, mayday alerts, and auto-remove pilot frequencies on disconnect.
+// @match        https://www.geo-fs.com/geofs.php*
+// @grant        none
+// ==/UserScript==
+
+(function() {
+    'use strict';
+
+    // ===== Load Firebase dynamically =====
+    const firebaseScripts = [
+        "https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js",
+        "https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"
+    ];
+    let loadedCount = 0;
+
+    firebaseScripts.forEach(src => {
+        const s = document.createElement('script');
+        s.src = src;
+        s.onload = () => {
+            loadedCount++;
+            if (loadedCount === firebaseScripts.length) initChat();
+        };
+        document.head.appendChild(s);
+    });
+
+    function initChat() {
+        // ===== Firebase config =====
+        const firebaseConfig = {
+            apiKey: "AIzaSyDRh8xxY8UsEf95oAW9vBt1_YVb_ncbjX8",
+            authDomain: "geofs-atc-chat-3b519.firebaseapp.com",
+            databaseURL: "https://geofs-atc-chat-3b519-default-rtdb.firebaseio.com",
+            projectId: "geofs-atc-chat-3b519",
+            storageBucket: "geofs-atc-chat-3b519.appspot.com",
+            messagingSenderId: "624973552014",
+            appId: "1:624973552014:web:13a999ed68080baba82cdf",
+            measurementId: "G-ZXHSRKSGWK"
+        };
+
+        const app = window.firebase.initializeApp(firebaseConfig);
+        const db = window.firebase.database();
+
+        // ===== Variables =====
+        let playerRole = null;
+        let playerName = prompt("Enter your username:");
+        let playerAircraft = null;
+        let playerFreq = null;
+        let chatHistory = {};
+        let flightInfo = {};
+        let unreadCounts = {};
+
+        // ===== Choose role =====
+        function chooseRole() {
+            const role = prompt("Choose your role: ATC or PILOT").toUpperCase();
+            if (role === "PILOT") {
+                playerRole = "PILOT";
+                playerAircraft = prompt("Enter your aircraft type:");
+                if (!playerAircraft) return chooseRole();
+
+                // Create unique frequency
+                playerFreq = Math.floor(Math.random() * 1000) + 100;
+
+                // Ask departure and arrival
+                const departureAirport = prompt("Enter departure airport (ICAO):");
+                const arrivalAirport = prompt("Enter arrival airport (ICAO):");
+                flightInfo[playerFreq] = { departure: departureAirport, arrival: arrivalAirport, name: playerName, aircraft: playerAircraft };
+
+                // Add to Firebase frequencies with online status
+                db.ref('frequencies/' + playerFreq).set({
+                    name: playerName,
+                    aircraft: playerAircraft,
+                    freq: playerFreq,
+                    departure: departureAirport,
+                    arrival: arrivalAirport,
+                    online: true
+                });
+
+                // Add initial system message
+                db.ref('chats/' + playerFreq).push({
+                    sender: "SYSTEM",
+                    role: "SYSTEM",
+                    msg: "An ATC will arrive soon. Please wait.",
+                    timestamp: Date.now()
+                });
+
+                // Remove frequency if pilot disconnects
+                window.addEventListener('beforeunload', () => {
+                    db.ref('frequencies/' + playerFreq).remove();
+                });
+
+                alert(`Connected as PILOT (${playerAircraft}). Frequency: ${playerFreq} MHz`);
+
+            } else if (role === "ATC") {
+                playerRole = "ATC";
+                alert("Connected as ATC.");
+            } else {
+                alert("Invalid choice, try again.");
+                chooseRole();
+            }
+        }
+        chooseRole();
+
+        // ===== Send message =====
+        function sendMessage(freq, sender, role, msg) {
+            db.ref('chats/' + freq).push({ sender, role, msg, timestamp: Date.now() });
+        }
+
+        // ===== Listen to frequency =====
+        function listenToFrequency(freq, callback) {
+            db.ref('chats/' + freq).on('child_added', snapshot => callback(snapshot.val()));
+        }
+
+        // ===== Show emergency alert =====
+        function showEmergencyAlert(freq, pilot) {
+            const alertBox = document.createElement("div");
+            alertBox.innerText = `!ALERT! Emergency! [${freq} MHz] - ${pilot}`;
+            Object.assign(alertBox.style, {
+                position: "fixed", top: "10px", right: "10px", backgroundColor: "red",
+                color: "white", padding: "10px", borderRadius: "8px", zIndex: 10000, fontWeight: "bold",
+                fontSize: "18px"
+            });
+            document.body.appendChild(alertBox);
+            setTimeout(() => document.body.removeChild(alertBox), 10000);
+        }
+
+        // ===== Update ATC notification badge =====
+        function updateATCNotif(freq, message, mayday=false) {
+            const btn = document.querySelector(`.freq-btn-${freq}`);
+            if(!btn) return;
+            unreadCounts[freq] = unreadCounts[freq] || 0;
+            unreadCounts[freq]++;
+            let badge = btn.querySelector(".notif-badge");
+            if(!badge){
+                badge = document.createElement("span");
+                badge.className="notif-badge";
+                Object.assign(badge.style, {
+                    position:"absolute", top:"-8px", right:"-8px", backgroundColor:"#1a73e8",
+                    color:"white", borderRadius:"50%", padding:"2px 6px", fontSize:"12px", fontWeight:"bold"
+                });
+                btn.style.position="relative";
+                btn.appendChild(badge);
+            }
+            badge.innerText = mayday ? "!" : unreadCounts[freq];
+            badge.style.backgroundColor = mayday ? "red" : "#1a73e8";
+        }
+
+        // ===== Create chat window =====
+        function createChatWindow(freq) {
+            if(!chatHistory[freq]) chatHistory[freq] = [];
+            unreadCounts[freq] = 0;
+
+            document.querySelectorAll(".geofs-atc-chat-window").forEach(el => el.remove());
+
+            const chatWindow = document.createElement("div");
+            chatWindow.className = "geofs-atc-chat-window";
+            Object.assign(chatWindow.style, {
+                position: "fixed", bottom: "10px", left: "10px", width: "320px", height: "250px",
+                backgroundColor: "rgba(0,0,0,0.85)", color: "white", borderRadius: "10px",
+                padding: "10px", zIndex: 10000, display: "flex", flexDirection: "column"
+            });
+
+            const header = document.createElement("div");
+            header.innerHTML = `${playerRole === "ATC" ? "ATC" : playerName + " ("+playerAircraft+")"} - Frequency ${freq} MHz <span style="float:right;cursor:pointer;color:red;font-weight:bold">X</span>`;
+            header.style.marginBottom = "5px";
+
+            const closeBtn = header.querySelector("span");
+            closeBtn.onclick = () => { document.body.removeChild(chatWindow); if(document.body.contains(atcButton)) return; document.body.appendChild(atcButton); };
+
+            if(playerRole==="ATC"){
+                const infoBtn = document.createElement("button");
+                infoBtn.innerText="Pilot Info";
+                infoBtn.style.marginLeft="10px";
+                infoBtn.onclick=()=> {
+                    db.ref('frequencies/'+freq).once('value', snap => {
+                        const info = snap.val();
+                        if(info) alert(`Name: ${info.name}\nAircraft: ${info.aircraft}\nDeparture: ${info.departure}\nArrival: ${info.arrival}`);
+                        else alert("No pilot info available.");
+                    });
+                };
+                header.appendChild(infoBtn);
+
+                const setInfoBtn = document.createElement("button");
+                setInfoBtn.innerText="Set Flight Info";
+                setInfoBtn.style.marginLeft="10px";
+                setInfoBtn.onclick = () => {
+                    db.ref('frequencies/' + freq).once('value', snap => {
+                        const info = snap.val() || {};
+                        const currentDep = info.departure || "";
+                        const currentArr = info.arrival || "";
+
+                        const dep = prompt("Enter departure airport:", currentDep);
+                        const arr = prompt("Enter arrival airport:", currentArr);
+
+                        if(dep) db.ref('frequencies/' + freq + '/departure').set(dep);
+                        if(arr) db.ref('frequencies/' + freq + '/arrival').set(arr);
+                        alert("Flight info updated!");
+                    });
+                };
+                header.appendChild(setInfoBtn);
+            }
+
+            chatWindow.appendChild(header);
+
+            const messagesDiv = document.createElement("div");
+            Object.assign(messagesDiv.style, { flex: "1", overflowY: "auto", fontSize: "14px", marginBottom: "5px" });
+            messagesDiv.innerHTML = chatHistory[freq].join("<br>");
+            chatWindow.appendChild(messagesDiv);
+
+            const input = document.createElement("input");
+            Object.assign(input.style, { width: "100%", padding: "5px", borderRadius: "5px", border: "none", outline: "none", color: "black" });
+            input.placeholder = "Type your message...";
+            chatWindow.appendChild(input);
+
+            input.addEventListener("keydown", function(e){
+                e.stopPropagation();
+                if(e.key==="Enter" && input.value.trim()!==""){
+                    const msg=input.value.trim();
+                    const sender = playerRole==="ATC" ? "ATC" : playerName;
+                    sendMessage(freq,sender,playerRole,msg);
+                    input.value="";
+                }
+            });
+
+            document.body.appendChild(chatWindow);
+            if(document.body.contains(atcButton)) document.body.removeChild(atcButton);
+
+            listenToFrequency(freq,message=>{
+                const formatted=`${message.sender}: ${message.msg}`;
+                chatHistory[freq].push(formatted);
+                messagesDiv.innerHTML=chatHistory[freq].join("<br>");
+                messagesDiv.scrollTop = messagesDiv.scrollHeight;
+
+                if(playerRole==="ATC"){
+                    const isMayday = message.msg.toLowerCase().includes("mayday");
+                    updateATCNotif(freq,message.msg,isMayday);
+                    if(isMayday) showEmergencyAlert(freq,message.sender);
+                }
+            });
+            input.focus();
+        }
+
+        // ===== Buttons =====
+        const atcButton = document.createElement("button");
+        atcButton.innerText="ATC Chat";
+        const mapButton = document.createElement("button");
+        mapButton.innerText="ATC Map 🗺️";
+        const settingsButton = document.createElement("button");
+        settingsButton.innerText="Settings";
+
+        const buttons = [atcButton,mapButton,settingsButton];
+        const styles = [{bottom:"10px",right:"10px",bg:"#333"},{bottom:"50px",right:"10px",bg:"#1a73e8"},{bottom:"90px",right:"10px",bg:"#555"}];
+
+        buttons.forEach((btn,i)=>{
+            Object.assign(btn.style,{
+                position:"fixed",bottom:styles[i].bottom,right:styles[i].right,zIndex:10000,
+                backgroundColor:styles[i].bg,color:"white",border:"1px solid white",
+                borderRadius:"5px",padding:"6px 12px",cursor:"pointer",fontFamily:"Arial, sans-serif"
+            });
+            document.body.appendChild(btn);
+        });
+
+        mapButton.onclick=()=>{ if(playerRole==="ATC") window.open("https://www.geo-fs.com/pages/map.php","_blank"); else alert("Only ATCs can open the map."); };
+
+        settingsButton.onclick=()=>{
+            if(playerRole==="PILOT"){
+                let newName = prompt("Change your name:",playerName);
+                if(newName){playerName=newName; db.ref('frequencies/'+playerFreq+'/name').set(newName);}
+                let newAircraft = prompt("Change aircraft type:",playerAircraft);
+                if(newAircraft){playerAircraft=newAircraft; db.ref('frequencies/'+playerFreq+'/aircraft').set(newAircraft);}
+                let newDep = prompt("Change departure airport:",flightInfo[playerFreq].departure);
+                if(newDep){flightInfo[playerFreq].departure=newDep; db.ref('frequencies/'+playerFreq+'/departure').set(newDep);}
+                let newArr = prompt("Change arrival airport:",flightInfo[playerFreq].arrival);
+                if(newArr){flightInfo[playerFreq].arrival=newArr; db.ref('frequencies/'+playerFreq+'/arrival').set(newArr);}
+                alert("Settings updated!");
+            } else if(playerRole==="ATC"){
+                let newName = prompt("Change your name:",playerName);
+                if(newName) playerName=newName;
+                alert("ATC name updated!");
+            }
+        };
+
+        atcButton.onclick=()=>{
+            if(playerRole==="ATC"){
+                db.ref('frequencies').once('value',snap=>{
+                    const freqs = snap.val();
+                    const onlineFreqs = Object.values(freqs || {}).filter(f => f.online);
+                    if(onlineFreqs.length===0){ alert("No active frequencies."); return; }
+
+                    const freqWindow=document.createElement("div");
+                    Object.assign(freqWindow.style,{
+                        position:"fixed",top:"30%",left:"50%",transform:"translate(-50%,-50%)",
+                        backgroundColor:"white",color:"black",padding:"15px",
+                        border:"2px solid black",borderRadius:"8px",zIndex:10000,fontFamily:"Arial,sans-serif",textAlign:"center"
+                    });
+
+                    const title=document.createElement("h3"); title.innerText="Select a frequency:"; freqWindow.appendChild(title);
+
+                    onlineFreqs.forEach(f=>{
+                        const btn=document.createElement("button");
+                        btn.innerText=f.freq+" MHz ("+f.name+")";
+                        btn.className=`freq-btn-${f.freq}`;
+                        Object.assign(btn.style,{
+                            display:"block",margin:"5px auto",padding:"8px 15px",backgroundColor:"#1a73e8",color:"white",
+                            border:"none",borderRadius:"5px",cursor:"pointer",fontWeight:"bold",position:"relative"
+                        });
+                        btn.onclick=()=>{
+                            playerFreq=f.freq;
+                            document.body.removeChild(freqWindow);
+                            createChatWindow(playerFreq);
+                            unreadCounts[f.freq]=0;
+                            const badge=btn.querySelector(".notif-badge");
+                            if(badge) badge.remove();
+                        };
+                        freqWindow.appendChild(btn);
+                    });
+
+                    const cancelBtn=document.createElement("button");
+                    cancelBtn.innerText="Cancel"; cancelBtn.style.marginTop="10px"; cancelBtn.onclick=()=>document.body.removeChild(freqWindow);
+                    freqWindow.appendChild(cancelBtn);
+
+                    document.body.appendChild(freqWindow);
+                });
+            } else if(playerRole==="PILOT"){
+                createChatWindow(playerFreq);
+            }
+        };
+    }
+})();
